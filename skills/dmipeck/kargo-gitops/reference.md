@@ -4,10 +4,97 @@ Placeholders: `<app>`, `<repo>` (https Git URL), `<image>` (cluster pull
 repo, no tag), `<cluster-test>`, `<cluster-staging>`, `<cluster-production>`
 (Argo CD cluster names from `argocd cluster list`).
 
-## Hub: meta Application
+## Hub: app-of-apps, namespace, identity
 
-Path in the hub gitops repo: `argocd/<app>/application.yaml`. List that
-dir from the hub `argocd/kustomization.yaml`.
+The hub app-of-apps syncs `argocd/<app>/`. Everything below goes in that
+dir, listed from the hub `argocd/kustomization.yaml`:
+
+```yaml
+kind: Kustomization
+resources:
+  - namespace.yaml
+  - serviceaccount.yaml
+  - rbac.yaml
+  - application.yaml
+```
+
+```yaml
+# namespace.yaml — the app's own namespace, not argocd
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: <app>
+  labels:
+    kargo.akuity.io/project: "true"
+```
+
+```yaml
+# serviceaccount.yaml — identity the meta Application syncs as
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: <app>-sync
+  namespace: <app>
+```
+
+```yaml
+# rbac.yaml — namespaced write access, cluster-scoped only where required
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: <app>-sync
+  namespace: <app>
+rules:
+  - apiGroups: ["argoproj.io"]
+    resources: ["applications", "applicationsets"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["kargo.akuity.io"]
+    resources: ["*"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: <app>-sync
+  namespace: <app>
+subjects:
+  - kind: ServiceAccount
+    name: <app>-sync
+    namespace: <app>
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: <app>-sync
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: <app>-sync
+rules:
+  # stage namespaces are created by the meta Application
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["get", "list", "watch", "create", "patch"]
+  # RBAC writes cannot be name-scoped; this is the deliberate loosening
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["roles", "rolebindings"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: <app>-sync
+subjects:
+  - kind: ServiceAccount
+    name: <app>-sync
+    namespace: <app>
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: <app>-sync
+```
+
+## Hub: meta Application
 
 ```yaml
 apiVersion: argoproj.io/v1alpha1
@@ -21,7 +108,6 @@ spec:
     repoURL: <repo>
     targetRevision: main
     path: argocd/<app>
-    kustomize: {}
   destination:
     server: https://kubernetes.default.svc
     namespace: argocd
@@ -34,11 +120,25 @@ spec:
       - ServerSideApply=true
 ```
 
+The meta Application runs as `<app>-sync` via impersonation, configured on
+the hub project that owns it:
+
 ```yaml
-kind: Kustomization
-resources:
-  - application.yaml
+# hub AppProject (e.g. default), destinationServiceAccounts added
+spec:
+  destinationServiceAccounts:
+    - server: https://kubernetes.default.svc
+      namespace: <app>
+      defaultServiceAccount: <app>-sync
 ```
+
+`appset.yaml` and the Kargo CRs set `metadata.namespace: <app>`, so this
+Application lands its children outside its own `argocd` destination. The
+hub project must allow destination namespace `<app>`. Impersonation covers
+namespaced destinations, where the ApplicationSet and Kargo CRs land. For
+cluster-scoped objects (the stage `Namespace`s) add a `namespace: ""`
+entry for the same server, or leave the controller's namespace permission
+in place.
 
 ## App repo: `argocd/<app>/kustomization.yaml`
 
@@ -48,6 +148,7 @@ resources:
   - kargo/
   - appproj.yaml
   - appset.yaml
+  - rbac/
 ```
 
 ## AppProject
@@ -60,12 +161,23 @@ metadata:
   namespace: argocd
 spec:
   destinations:
-    - namespace: <app>
+    - namespace: <app>-test
       name: <cluster-test>
-    - namespace: <app>
+    - namespace: <app>-staging
       name: <cluster-staging>
-    - namespace: <app>
+    - namespace: <app>-production
       name: <cluster-production>
+  # each generated Application syncs as its own stage account
+  destinationServiceAccounts:
+    - server: https://kubernetes.default.svc
+      namespace: <app>-test
+      defaultServiceAccount: <app>-test-sync
+    - server: https://kubernetes.default.svc
+      namespace: <app>-staging
+      defaultServiceAccount: <app>-staging-sync
+    - server: https://kubernetes.default.svc
+      namespace: <app>-production
+      defaultServiceAccount: <app>-production-sync
   sourceNamespaces:
     - <app>
   sourceRepos:
@@ -93,17 +205,17 @@ spec:
           - stage: test
             bundleSlug: <app>-test
             appName: <app>-test
-            namespace: <app>
+            namespace: <app>-test
             destination: <cluster-test>
           - stage: staging
             bundleSlug: <app>-staging
             appName: <app>-staging
-            namespace: <app>
+            namespace: <app>-staging
             destination: <cluster-staging>
           - stage: production
             bundleSlug: <app>-production
             appName: <app>-production
-            namespace: <app>
+            namespace: <app>-production
             destination: <cluster-production>
   template:
     metadata:
@@ -133,31 +245,78 @@ spec:
           - ServerSideApply=true
 ```
 
+## Stage namespaces and identities
+
+Applied by the meta Application, one block per stage: the stage namespace,
+its ServiceAccount, and a Role/RoleBinding scoped to that namespace.
+
+```yaml
+# argocd/<app>/rbac/stage-rbac.yaml — repeat per stage
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: <app>-test
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: <app>-test-sync
+  namespace: <app>-test
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: <app>-test-sync
+  namespace: <app>-test
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments", "statefulsets", "daemonsets", "replicasets"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["services", "configmaps", "secrets", "serviceaccounts", "persistentvolumeclaims", "pods"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["ingresses", "networkpolicies"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["batch"]
+    resources: ["jobs", "cronjobs"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: <app>-test-sync
+  namespace: <app>-test
+subjects:
+  - kind: ServiceAccount
+    name: <app>-test-sync
+    namespace: <app>-test
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: <app>-test-sync
+```
+
+Start from that list and add the API groups the workload actually uses
+(CRDs, `policy`, `autoscaling`). The AppProject
+`destinationServiceAccounts` entries point at these accounts, so an
+over-broad Role is the only way a generated Application gains access.
+
 ## Kargo
 
 ### `kargo/kustomization.yaml`
 
+No `namespace.yaml` here — the app-of-apps owns `<app>`.
+
 ```yaml
 kind: Kustomization
 resources:
-  - namespace.yaml
   - project.yaml
   - warehouse.yaml
   - promotiontask-update-images.yaml
   - stage-test.yaml
   - stage-staging.yaml
   - stage-production.yaml
-```
-
-### Namespace
-
-```yaml
-apiVersion: v1
-kind: Namespace
-metadata:
-  name: <app>
-  labels:
-    kargo.akuity.io/project: "true"
 ```
 
 ### Project + ProjectConfig
@@ -320,13 +479,17 @@ Production freight `stages: [staging]`.
 
 ```yaml
 kind: Kustomization
-namespace: <app>
+namespace: <app>-<stage>
 images:
   - name: <image>
     newTag: 0.0.0
 resources:
   - ../../bases/default/
 ```
+
+Each overlay sets its own stage namespace (`<app>-test`,
+`<app>-production`); the base carries no namespace. `CreateNamespace=true`
+on the generated Application makes the namespace on first sync.
 
 Kargo overwrites `newTag` on promote. Seed `newTag` with the tag currently
 running in that environment.
