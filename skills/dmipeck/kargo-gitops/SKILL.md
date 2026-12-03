@@ -1,18 +1,19 @@
 ---
 name: kargo-gitops
 description: >-
-  Set up in-repo Kustomize, Argo CD, and Kargo: dir layout, a meta
-  Application that manages an ApplicationSet, and promotions (automatic
-  test and staging, manual prod). Use when adding argocd/ and config/ to
-  an app, replacing a central kustomize repo, or wiring Kargo stages.
+  Use when setting up or changing Argo CD and Kargo GitOps: layout,
+  meta Application, ApplicationSet, stages, promotions.
 ---
 
 # Kargo GitOps
 
 In-repo GitOps for an application. Workloads live under `config/`. Argo CD
-and Kargo CRs live under `argocd/<app>/`. A **meta Application** in a hub
-gitops repo syncs those CRs. The ApplicationSet then syncs **rendered**
-manifests from `stage/<overlay>` branches that Kargo writes.
+and Kargo CRs live under `argocd/<app>/`. A hub repo runs an
+**app-of-apps** that creates the app namespace, a sync ServiceAccount, and
+the RBAC for it, then a **meta Application** that runs as that account and
+syncs `argocd/<app>/`. The ApplicationSet then syncs **rendered** manifests
+from `stage/<overlay>` branches that Kargo writes, each generated
+Application running as its own stage ServiceAccount.
 
 Canonical promotion: **automatic test and staging, manual prod**.
 
@@ -21,23 +22,26 @@ Copy YAML from [reference.md](reference.md). Replace `<app>`, `<repo>`,
 
 ## Dir layout
 
+App repo:
+
 ```
 config/
   bases/
-    default/                 # includes workload bases; namespace: <app>
+    default/                 # workload bases; no namespace (overlay sets it)
     <workload>/              # Deployment, Service, … — image tag 0.0.0
   overlays/
-    <app>-test/
-    <app>-staging/
-    <app>-production/        # namespace + images.newTag
+    <app>-test/              # namespace: <app>-test
+    <app>-staging/           # namespace: <app>-staging
+    <app>-production/        # namespace: <app>-production; images.newTag
 argocd/
-  <app>/
-    kustomization.yaml       # kargo/, appproj.yaml, appset.yaml
-    appproj.yaml
-    appset.yaml
-    kargo/
+  <app>/                     # synced by the meta Application
+    kustomization.yaml       # kargo/, appproj.yaml, appset.yaml, rbac/
+    appproj.yaml             # namespace: argocd
+    appset.yaml              # metadata.namespace: <app>
+    rbac/
+      stage-rbac.yaml        # per stage: Namespace + SA + Role + RoleBinding
+    kargo/                   # every CR: namespace <app>
       kustomization.yaml
-      namespace.yaml         # label kargo.akuity.io/project: "true"
       project.yaml           # Project + ProjectConfig
       warehouse.yaml
       promotiontask-update-images.yaml
@@ -46,6 +50,21 @@ argocd/
       stage-production.yaml
 ```
 
+Hub repo (app-of-apps source, e.g. `*/kustomize`):
+
+```
+argocd/<app>/
+  kustomization.yaml         # namespace, serviceaccount, rbac, application
+  namespace.yaml             # ns <app>, kargo.akuity.io/project: "true"
+  serviceaccount.yaml        # <app>-sync
+  rbac.yaml                  # Role/RoleBinding in <app> + cluster-scoped bits
+  application.yaml           # meta Application → app repo argocd/<app>
+```
+
+The app-of-apps owns the `<app>` namespace, its ServiceAccount, and that
+account's RBAC. Those must exist before the meta Application syncs, so
+keep `namespace.yaml` out of the app repo and out of `kargo/`.
+
 Rules:
 
 1. One overlay per stage. Overlay sets `namespace` and `images:` (the pin
@@ -53,6 +72,45 @@ Rules:
 2. Do not change live workload **selectors** when porting manifests.
 3. `.kustomize-ci.yaml` lists overlay paths (and optionally `argocd/<app>`).
 4. Omit a stage that has no cluster. Do not invent a fake environment.
+5. Namespaces, three tiers: the meta Application and AppProject live in
+   `argocd`; the ApplicationSet and Kargo CRs live in `<app>`; workloads
+   live in `<app>-<stage>` (`myapp-test`, `myapp-production`). Never sync
+   a stage into `argocd`, `<app>`, or a shared namespace.
+6. No Application runs as the controller's cluster-admin account. Each
+   namespace carries its own sync ServiceAccount and Role/RoleBinding:
+   `<app>-sync` in `<app>`, `<app>-<stage>-sync` in `<app>-<stage>`.
+
+## App-of-apps and least privilege
+
+A hub app-of-apps owns the meta Application's namespace and identity. Its
+sync creates, before the meta Application exists:
+
+1. `Namespace <app>` with `kargo.akuity.io/project: "true"`
+2. `ServiceAccount <app>-sync` in `<app>`
+3. `Role` + `RoleBinding` giving `<app>-sync` write access to Applications,
+   ApplicationSets, and Kargo CRs **in `<app>` only**
+4. A `ClusterRole` + `ClusterRoleBinding` for the two cluster-scoped
+   needs: creating/patching `namespaces`, and writing the per-stage
+   `roles`/`rolebindings` the meta Application plants
+
+The meta Application then runs as `<app>-sync` (impersonation via the
+AppProject's `destinationServiceAccounts` for `<app>`), so a compromise of
+the app repo cannot touch anything outside its own namespaces. Because
+RBAC writes cannot be name-scoped, the ClusterRole is the one deliberate
+loosening — narrow it to the stage namespaces if you'd rather have the hub
+create them.
+
+The meta Application repeats the pattern downwards: alongside the Kargo
+CRs it applies `rbac/stage-rbac.yaml`, creating for each stage namespace
+`<app>-<stage>`, ServiceAccount `<app>-<stage>-sync`, and a Role/
+RoleBinding scoped to that namespace. AppProject `<app>` maps each stage
+destination to its account, so every Application the ApplicationSet
+generates also syncs least-privilege.
+
+Ordering matters on a fresh install: namespace + SA + RBAC first (hub),
+then the meta Application, then the stage namespaces. A meta Application
+whose `<app>` ServiceAccount is missing fails to sync instead of silently
+degrading to the controller account.
 
 ## Meta Application
 
@@ -65,25 +123,32 @@ source:
   repoURL: <repo>
   targetRevision: main
   path: argocd/<app>
-  kustomize: {}
 destination:
   server: https://kubernetes.default.svc
   namespace: argocd
 ```
 
+The meta Application stays in `argocd` alongside the hub app-of-apps. Its
+AppProject must allow destination namespace `<app>`, because `appset.yaml`
+and every Kargo CR set `metadata.namespace: <app>` so they land in the
+app's own namespace instead of `argocd`. That AppProject also lists
+`destinationServiceAccounts` for `<app>` → `<app>-sync`.
+
 Automated prune + selfHeal. `project: default` (or whatever owns hub
 apps). Register it in the hub `argocd/kustomization.yaml`.
 
 That sync creates: AppProject, ApplicationSet, Kargo Project / Warehouse /
-Stages / PromotionTask, and the app namespace (Kargo project label).
+Stages / PromotionTask, the stage namespaces, and their sync accounts.
+It does **not** create the `<app>` namespace — the app-of-apps owns it.
 
 SCM ApplicationSets that match `*-kustomize` will **not** discover a
 normal app repo. App repos need this static meta Application.
 
 ## ApplicationSet
 
-Lives in namespace `<app>` (Applications-in-any-namespace). One list
-element per stage. Each generated Application syncs a **rendered** tree:
+Lives in namespace `<app>`, not `argocd` (set `metadata.namespace`;
+Applications-in-any-namespace). One list element per stage. Each generated
+Application syncs a **rendered** tree into a stage-suffixed namespace:
 
 ```
 source:
@@ -95,12 +160,17 @@ destination:
   name: "{{destination}}"          # Argo CD cluster name as registered
 ```
 
-`bundleSlug` = overlay dir name (`<app>-test`, …). Annotate
+`bundleSlug` = overlay dir name (`<app>-test`, …). The `namespace` template
+variable should resolve to `<app>-<stage>` (e.g., `myapp-test`, `myapp-production`).
+
+Annotate
 
 `kargo.akuity.io/authorized-stage: <app>:{{stage}}`
 
 AppProject (namespace `argocd`): `sourceRepos: [<repo>]`, destinations
-for every `{namespace, cluster}` pair, `sourceNamespaces: [<app>]`.
+for every `{namespace, cluster}` pair, `sourceNamespaces: [<app>]`, and
+one `destinationServiceAccounts` entry per stage namespace pointing at
+`<app>-<stage>-sync`.
 
 ## Kargo promotions
 
@@ -151,6 +221,12 @@ not files in the app repo.
 
 Meta Application + ApplicationSet do nothing useful until the first
 promote creates `stage/<app>-test` (auto) and so on.
+
+Order the first rollout: app-of-apps (namespace, `<app>-sync`, RBAC) →
+meta Application (ApplicationSet, Kargo CRs, stage namespaces, stage
+accounts) → first promote. A meta Application syncing before `<app>-sync`
+exists fails outright; that is the intended failure, not a reason to fall
+back to the controller account.
 
 Do **not** delete the old hub Application/ApplicationSet that still syncs
 live workloads until:
